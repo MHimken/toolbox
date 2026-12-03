@@ -113,3 +113,98 @@ uses public example domains.
 
 Thanks to [httpbin.org](https://httpbin.org) for providing public HTTP request and redirect
 endpoints used to validate redirect handling and the five-redirect boundary.
+
+## Stale Device Cleanup Alert (on-premises)
+
+`Send-StaleDeviceCleanupAlertOnPrem.ps1` is the on-premises copy of the Azure Automation runbook
+`Intune\Runbooks\Send-StaleDeviceCleanupAlert.ps1`. It forecasts which Intune devices reach the
+tenant's device cleanup rule threshold within `NotifyBeforeDays`, routes each device by an Entra
+device extension attribute, and mails every recipient a digest with only the devices routed to
+that address. Mail goes over SMTP through a configurable Exchange server. The script only reads
+data and never changes a device, an extension attribute, or a cleanup rule.
+
+### Requirements
+
+- PowerShell 7.4 or later
+- `Microsoft.Graph.Authentication` module
+- Microsoft Graph permissions `DeviceManagementManagedDevices.Read.All` and `Device.Read.All`:
+  application permissions with admin consent for the certificate sign-in, or delegated
+  permissions for the interactive sign-in
+- For unattended runs, an app registration certificate with its private key in
+  `Cert:\CurrentUser\My` of the account that runs the script
+- An Exchange receive connector that accepts the sender from this host
+
+### Usage
+
+Preview the routing with an interactive sign-in. No mail is sent:
+
+```powershell
+.\Send-StaleDeviceCleanupAlertOnPrem.ps1 `
+    -RecipientMapJson '{"Berlin":["berlin-it@example.org","service-desk@example.org"],"Paris":"paris-it@example.org"}' `
+    -SenderAddress 'intune@example.org' `
+    -SmtpServer 'mail.example.org'
+```
+
+Send unattended, for example from a scheduled task running as a group managed service account:
+
+```powershell
+.\Send-StaleDeviceCleanupAlertOnPrem.ps1 `
+    -TenantId 'example.onmicrosoft.com' `
+    -ClientId '00000000-0000-0000-0000-000000000000' `
+    -CertificateThumbprint '0123456789ABCDEF0123456789ABCDEF01234567' `
+    -RecipientMapJson '{"Berlin":"berlin-it@example.org","Paris":"paris-it@example.org"}' `
+    -SenderAddress 'intune@example.org' `
+    -SmtpServer 'mail.example.org' `
+    -UseDefaultSmtpCredentials `
+    -LogPath 'D:\Logs\StaleDeviceCleanupAlert' `
+    -Mode Send
+```
+
+Use SMTP AUTH on the client submission connector:
+
+```powershell
+.\Send-StaleDeviceCleanupAlertOnPrem.ps1 @settings -SmtpPort 587 -SmtpCredential (Get-Credential) -Mode Send
+```
+
+### Parameters
+
+| Parameter | Description |
+| --- | --- |
+| `NotifyBeforeDays` | Days of advance notice. The default is 7. Zero selects only devices already at the threshold. |
+| `ExtensionAttributeNumber` | Entra device extension attribute 1 through 15 used for routing. The default is 3. |
+| `RecipientMapJson` | JSON object that maps attribute values to one address or an array of addresses. Keys match case-insensitively after trimming whitespace. |
+| `SenderAddress` | Address in the From header of every digest. |
+| `SmtpServer` | Host name or IP address of the Exchange server or the load-balanced SMTP namespace. |
+| `SmtpPort` | SMTP port. The default is 25. Use 587 for the client submission connector. Port 465 is rejected because System.Net.Mail only supports STARTTLS. |
+| `SmtpEncryption` | `StartTls` (default) requires STARTTLS with a server certificate that this host trusts. `None` sends without encryption and is only accepted without `SmtpCredential`. |
+| `SmtpCredential` | Credential for SMTP AUTH. Requires `StartTls`. |
+| `UseDefaultSmtpCredentials` | Authenticates to SMTP with the Windows account that runs the script (Kerberos or NTLM). Without this switch and without `SmtpCredential`, the connection is anonymous. |
+| `Mode` | `Preview` (default) writes one row per device and recipient to the pipeline. `Send` submits mail and writes one result per recipient. |
+| `TenantId` | Tenant ID or primary domain. Required with `CertificateThumbprint`. |
+| `ClientId` | Application (client) ID. Required with `CertificateThumbprint`. |
+| `CertificateThumbprint` | App registration certificate thumbprint for the app-only sign-in. When omitted, the script signs in interactively. |
+| `LogPath` | Log directory. The current folder is used by default. |
+| `LogFile` | Log filename. A timestamped filename is generated when omitted. |
+
+### Behavior
+
+- The shortest applicable cleanup rule per platform applies, and both the warning and due
+  boundaries are inclusive.
+- Intune `azureADDeviceId` is matched to the Entra `deviceId`. Devices without an Entra match or
+  without a mapped attribute value are written to the log and the warning stream and never
+  receive a default recipient.
+- Every recipient gets a separate message that only lists the devices routed to that address.
+- No mail is sent in Preview mode, when no device is in the window, or when no device is routed.
+- Every Graph request goes through the GraphRetry block, which honors `Retry-After` on throttling.
+- An app-only Graph session is disconnected when the script finishes.
+- Anonymous relay on an Exchange frontend connector only delivers to accepted domains.
+
+### Tests
+
+`tests\Test-StaleDeviceCleanupAlertOnPrem.ps1` runs offline with synthetic Graph data. SMTP
+messages go to a temporary pickup directory, and a Send run against a closed loopback port checks
+failure handling. Run it in a fresh PowerShell 7.4 process:
+
+```powershell
+pwsh -NoProfile -File .\tests\Test-StaleDeviceCleanupAlertOnPrem.ps1
+```

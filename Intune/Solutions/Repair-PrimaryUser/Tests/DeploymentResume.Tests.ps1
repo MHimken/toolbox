@@ -24,7 +24,8 @@ $readerRoleDefinitionId = "/subscriptions/$testSubscriptionId/providers/Microsof
 $mockDeploymentEnvironment = @{
     Resources = @{}
     Runbooks = @{}
-    ImportedRunbookPaths = @{}
+    RunbookContents = @{}
+    DropRunbookParameters = $false
     Schedules = @{}
     Links = @{}
     Variables = @{}
@@ -46,6 +47,8 @@ $mockDeploymentEnvironment = @{
     RoleAssignmentExists = $false
     ManualRoleAssignments = @()
     ConfirmationAnswer = 'NO'
+    ConfirmationAnswers = [Collections.Generic.Queue[string]]::new()
+    ConfirmationPrompts = [Collections.Generic.List[string]]::new()
     ConfirmationRequests = 0
     ResourceGroupExists = $true
 }
@@ -88,13 +91,17 @@ function Connect-MgGraph {}
 function Disconnect-MgGraph {}
 function bicep {}
 function Read-Host {
+    param([string]$Prompt)
     $mockDeploymentEnvironment.ConfirmationRequests++
+    $mockDeploymentEnvironment.ConfirmationPrompts.Add($Prompt)
+    if ($mockDeploymentEnvironment.ConfirmationAnswers.Count -gt 0) { return $mockDeploymentEnvironment.ConfirmationAnswers.Dequeue() }
     return $mockDeploymentEnvironment.ConfirmationAnswer
 }
 function Get-AzContext {
     [pscustomobject]@{
         Subscription = [pscustomobject]@{ Id = $testSubscriptionId }
         Tenant = [pscustomobject]@{ Id = $testTenantId }
+        Environment = [pscustomobject]@{ ResourceManagerUrl = 'https://management.azure.com/' }
     }
 }
 function Get-AzResourceGroup {
@@ -185,7 +192,7 @@ function Invoke-AzRestMethod {
     [pscustomobject]@{ StatusCode = 200; Content = (@{ id = $resourceId } | ConvertTo-Json -Compress) }
 }
 function Get-AzAutomationAccount {
-    [pscustomobject]@{ Identity = [pscustomobject]@{ PrincipalId = $testPrincipalId } }
+    [pscustomobject]@{ Location = 'westeurope'; Identity = [pscustomobject]@{ PrincipalId = $testPrincipalId } }
 }
 function New-AzResourceGroupDeployment {
     param([string]$Mode, [hashtable]$TemplateParameterObject)
@@ -257,13 +264,77 @@ function Invoke-MgGraphRequest {
         [pscustomobject]@{ id = $testPrincipalId }
     }
 }
-function Import-AzAutomationRunbook {
-    param([string]$Name, [string]$Path)
-    $mockDeploymentEnvironment.Imports++
-    $mockDeploymentEnvironment.Runbooks[$Name] = [pscustomobject]@{ Name = $Name; State = 'Published' }
-    $mockDeploymentEnvironment.ImportedRunbookPaths[$Name] = $Path
+# Az.Automation 1.13.0 stores runbooks from Import-AzAutomationRunbook as one line without parameters.
+function Import-AzAutomationRunbook { throw 'Runbooks must be imported through the Azure Automation REST API.' }
+function Get-AzAutomationRunbook { throw 'Runbooks must be read through the Azure Automation REST API.' }
+function Get-AzAccessToken {
+    [CmdletBinding()]
+    param([string]$ResourceUrl, [switch]$AsSecureString)
+    Assert-Condition ($ResourceUrl -eq 'https://management.azure.com/' -and $AsSecureString) 'Runbook requests must use a SecureString Resource Manager token.'
+    [pscustomobject]@{ Token = (ConvertTo-SecureString -String 'test-token' -AsPlainText -Force) }
 }
-function Get-AzAutomationRunbook { $mockDeploymentEnvironment.Runbooks.Values }
+# Emulates the runbook REST API: content uploads and publishing finish asynchronously, and publishing reads the param block.
+function Invoke-WebRequest {
+    [CmdletBinding()]
+    param(
+        [string]$Uri, [string]$Method, [byte[]]$Body, [string]$ContentType,
+        [string]$Authentication, [securestring]$Token, [switch]$SkipHttpErrorCheck
+    )
+    Assert-Condition ($Authentication -eq 'Bearer' -and $null -ne $Token -and $SkipHttpErrorCheck) 'Runbook requests must use a bearer token and read HTTP errors.'
+    $runbooksUri = "https://management.azure.com$testAutomationId/runbooks/"
+    $requestPath, $requestQuery = $Uri -split '\?', 2
+    Assert-Condition ($requestPath.StartsWith($runbooksUri, [StringComparison]::OrdinalIgnoreCase)) "Unexpected web request '$Uri'."
+    $runbookName, $operation = $requestPath.Substring($runbooksUri.Length) -split '/', 2
+    $runbook = $mockDeploymentEnvironment.Runbooks[$runbookName]
+    if ($Method -eq 'GET' -and $operation -like 'operationResults/*') {
+        return [pscustomobject]@{ StatusCode = 200; Headers = @{}; Content = '' }
+    }
+    Assert-Condition ($requestQuery -eq 'api-version=2023-11-01') 'Runbook requests must use the template API version.'
+    $acceptedResponse = [pscustomobject]@{
+        StatusCode = 202
+        Headers = @{ Location = "$runbooksUri$runbookName/operationResults/$([guid]::NewGuid())?api-version=2023-11-01"; 'Retry-After' = '0' }
+        Content = ''
+    }
+    if ($Method -eq 'GET' -and $null -eq $operation) {
+        if ($null -eq $runbook) {
+            return [pscustomobject]@{ StatusCode = 404; Headers = @{}; Content = '{"error":{"code":"ResourceNotFound","message":"Not found."}}' }
+        }
+        $publishedParameters = @{}
+        foreach ($parameterName in $runbook.Parameters) { $publishedParameters[$parameterName] = @{ type = 'System.String'; isMandatory = $false } }
+        $runbookResource = @{
+            id = "$testAutomationId/runbooks/$runbookName"
+            properties = @{ runbookType = 'PowerShell72'; state = $runbook.State; parameters = $publishedParameters }
+        }
+        return [pscustomobject]@{ StatusCode = 200; Headers = @{}; Content = ($runbookResource | ConvertTo-Json -Depth 5 -Compress) }
+    }
+    if ($Method -eq 'PUT' -and $null -eq $operation) {
+        $runbookDefinition = [Text.Encoding]::UTF8.GetString($Body) | ConvertFrom-Json -AsHashtable
+        Assert-Condition ($ContentType -eq 'application/json' -and $runbookDefinition.name -eq $runbookName -and
+            $runbookDefinition.location -eq 'westeurope' -and $runbookDefinition.properties.runbookType -eq 'PowerShell72') `
+            'Runbooks must be PowerShell 7.2 runbooks in the Automation Account location.'
+        if ($null -eq $runbook) {
+            $mockDeploymentEnvironment.Runbooks[$runbookName] = [pscustomobject]@{ Name = $runbookName; State = 'New'; Parameters = @(); Draft = '' }
+        }
+        return [pscustomobject]@{ StatusCode = 200; Headers = @{}; Content = '{}' }
+    }
+    if ($Method -eq 'PUT' -and $operation -eq 'draft/content') {
+        Assert-Condition ($null -ne $runbook -and $ContentType -eq 'text/powershell') 'Runbook content must be uploaded as text/powershell.'
+        $runbook.Draft = [Text.Encoding]::UTF8.GetString($Body)
+        return $acceptedResponse
+    }
+    if ($Method -eq 'POST' -and $operation -eq 'publish') {
+        Assert-Condition ($null -ne $runbook -and $runbook.Draft -ne '') 'Only uploaded runbook content can be published.'
+        $runbookAst = [Management.Automation.Language.Parser]::ParseInput($runbook.Draft, [ref]$null, [ref]$null)
+        $runbook.Parameters = @(if ($null -ne $runbookAst.ParamBlock -and -not $mockDeploymentEnvironment.DropRunbookParameters) {
+            $runbookAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }
+        })
+        $runbook.State = 'Published'
+        $mockDeploymentEnvironment.RunbookContents[$runbookName] = $runbook.Draft
+        $mockDeploymentEnvironment.Imports++
+        return $acceptedResponse
+    }
+    throw "Unexpected runbook request $Method $Uri."
+}
 function Get-AzAutomationSchedule { $mockDeploymentEnvironment.Schedules.Values }
 function Get-AzAutomationScheduledRunbook {
     param([string]$RunbookName)
@@ -280,9 +351,16 @@ function Remove-AzAutomationSchedule {
     $mockDeploymentEnvironment.Schedules.Remove($Name) | Out-Null
 }
 function Register-AzAutomationScheduledRunbook {
-    param([string]$RunbookName, [string]$ScheduleName)
+    param([string]$RunbookName, [string]$ScheduleName, [hashtable]$Parameters)
     if ($mockDeploymentEnvironment.FailWeeklyRegistration -and $ScheduleName -eq 'RepairPrimaryUser-WeeklyAnalysis') {
         throw 'Simulated weekly registration failure'
+    }
+    # Like Az.Automation, reject schedule parameters that the published runbook does not declare.
+    $runbook = $mockDeploymentEnvironment.Runbooks[$RunbookName]
+    foreach ($parameterName in $Parameters.Keys) {
+        if ($null -eq $runbook -or $runbook.State -ne 'Published' -or $parameterName -notin $runbook.Parameters) {
+            throw 'Invalid runbook parameters.'
+        }
     }
     $mockDeploymentEnvironment.Links[$ScheduleName] = [pscustomobject]@{
         RunbookName = $RunbookName; ScheduleName = $ScheduleName
@@ -338,9 +416,14 @@ try {
     Assert-Condition ($mockDeploymentEnvironment.Deployments -eq 1 -and $mockDeploymentEnvironment.Imports -eq 2 -and
         $mockDeploymentEnvironment.ScheduleCreations -eq 3) 'A completed resume must avoid redeployment.'
     Assert-DeploymentFailure -Parameters @{ DeploymentStatePath = $checkpointPath } -ExpectedMessage 'Resume was declined'
-    Assert-Condition ($mockDeploymentEnvironment.ConfirmationRequests -eq 1) 'Automatic resume must request confirmation.'
+    Assert-Condition ($mockDeploymentEnvironment.ConfirmationRequests -eq 1 -and
+        $mockDeploymentEnvironment.ConfirmationPrompts[0].EndsWith('Type YES in capital letters to continue')) 'Automatic resume must ask for YES in capital letters.'
+    # A yes in the wrong letter case asks again instead of cancelling.
+    $mockDeploymentEnvironment.ConfirmationAnswers.Enqueue('yes')
     $mockDeploymentEnvironment.ConfirmationAnswer = 'YES'
-    & $deploymentScript -DeploymentStatePath $checkpointPath | Out-Null
+    $confirmationOutput = & $deploymentScript -DeploymentStatePath $checkpointPath 3>&1 | Out-String -Width 4096
+    Assert-Condition ($mockDeploymentEnvironment.ConfirmationRequests -eq 3 -and
+        $confirmationOutput.Contains('Confirmation requires YES in capital letters.')) 'A lowercase yes must repeat the confirmation.'
     Assert-Condition ($mockDeploymentEnvironment.Deployments -eq 1) 'A confirmed parameterless resume must reuse saved configuration.'
 
     # Exclusion variables start empty, change only when their parameter is supplied, and otherwise keep portal edits.
@@ -382,6 +465,29 @@ try {
     $savedCheckpoint | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $checkpointPath
     & $deploymentScript @resumeParameters | Out-Null
     Assert-Condition ($mockDeploymentEnvironment.Imports -eq 4 -and $mockDeploymentEnvironment.Deployments -eq 1) 'A changed runbook hash must trigger only its import.'
+
+    # Az.Automation 1.13.0 published runbooks as one line without parameters, so registering their schedules failed.
+    $mockDeploymentEnvironment.Runbooks['Collect-PrimaryUserSignInData'].Parameters = @()
+    $mockDeploymentEnvironment.Links.Remove('RepairPrimaryUser-DailyCollection')
+    $repairOutput = & $deploymentScript @resumeParameters 3>&1 | Out-String -Width 4096
+    $collectorSourcePath = Join-Path (Split-Path (Split-Path $deploymentScript -Parent) -Parent) 'Runbooks\Collect-PrimaryUserSignInData.ps1'
+    Assert-Condition ($mockDeploymentEnvironment.Imports -eq 5 -and
+        $repairOutput.Contains('Published runbook Collect-PrimaryUserSignInData does not declare the parameters')) 'A published runbook without parameters must be imported again.'
+    Assert-Condition ($mockDeploymentEnvironment.RunbookContents['Collect-PrimaryUserSignInData'] -ceq
+        [IO.File]::ReadAllText($collectorSourcePath)) 'Runbook files must be uploaded unchanged.'
+    Assert-Condition ($mockDeploymentEnvironment.Links.ContainsKey('RepairPrimaryUser-DailyCollection') -and
+        (Read-TestCheckpoint).deploymentCompleted) 'The schedule must be registered after the runbook is repaired.'
+
+    # An import completes only when the published runbook declares the parameters of its source file.
+    $mockDeploymentEnvironment.Runbooks.Remove('Repair-PrimaryUserAssignments')
+    $mockDeploymentEnvironment.DropRunbookParameters = $true
+    Assert-DeploymentFailure -Parameters $resumeParameters `
+        -ExpectedMessage 'was uploaded, but the published runbook does not declare the parameters StorageAccountName'
+    Assert-Condition (-not (Read-TestCheckpoint).completedStages.Contains('Repair-PrimaryUserAssignments')) 'An unverified import must not be checkpointed.'
+    $mockDeploymentEnvironment.DropRunbookParameters = $false
+    & $deploymentScript @resumeParameters | Out-Null
+    Assert-Condition ((Read-TestCheckpoint).deploymentCompleted -and
+        $mockDeploymentEnvironment.Runbooks['Repair-PrimaryUserAssignments'].Parameters -contains 'DaysToAnalyze') 'A resume must import the unverified runbook again.'
     $mockDeploymentEnvironment.Resources.Remove("$testStorageId/tableServices/default/tables/PrimaryUserAudit")
     $mockDeploymentEnvironment.ThrowMissingResource = $true
     & $deploymentScript @resumeParameters | Out-Null
@@ -530,30 +636,32 @@ try {
     foreach ($runbookName in $runbookNames) {
         $sourceRunbookPath = Join-Path $sourceSolutionRoot "Runbooks\$runbookName.ps1"
         Copy-Item -LiteralPath $sourceRunbookPath -Destination $layoutRunbooksDirectory
-        Copy-Item -LiteralPath $sourceRunbookPath -Destination $layoutDeploymentDirectory
+        # The adjacent copy differs from the parent copy, so the uploaded content shows which file was imported.
+        [IO.File]::WriteAllText((Join-Path $layoutDeploymentDirectory "$runbookName.ps1"),
+            [IO.File]::ReadAllText($sourceRunbookPath) + "`n# Adjacent copy`n")
     }
     $deploymentScript = Join-Path $layoutDeploymentDirectory 'Deploy-RepairPrimaryUser.ps1'
 
     & $deploymentScript @initialParameters -ForceRecreate -SkipGraphPermissionGrant | Out-Null
     foreach ($runbookName in $runbookNames) {
-        Assert-Condition ($mockDeploymentEnvironment.ImportedRunbookPaths[$runbookName] -eq
-            (Join-Path $layoutRunbooksDirectory "$runbookName.ps1")) 'Parent Runbooks must take precedence over adjacent copies.'
+        Assert-Condition ($mockDeploymentEnvironment.RunbookContents[$runbookName] -ceq
+            [IO.File]::ReadAllText((Join-Path $layoutRunbooksDirectory "$runbookName.ps1"))) 'Parent Runbooks must take precedence over adjacent copies.'
     }
 
     $parentCollectorPath = Join-Path $layoutRunbooksDirectory 'Collect-PrimaryUserSignInData.ps1'
     $adjacentCollectorPath = Join-Path $layoutDeploymentDirectory 'Collect-PrimaryUserSignInData.ps1'
     Remove-Item -LiteralPath $parentCollectorPath -Force
     & $deploymentScript @initialParameters -ForceRecreate -SkipGraphPermissionGrant | Out-Null
-    Assert-Condition ($mockDeploymentEnvironment.ImportedRunbookPaths['Collect-PrimaryUserSignInData'] -eq
-        $adjacentCollectorPath) 'A missing parent collector must fall back to the adjacent file.'
-    Assert-Condition ($mockDeploymentEnvironment.ImportedRunbookPaths['Repair-PrimaryUserAssignments'] -eq
-        (Join-Path $layoutRunbooksDirectory 'Repair-PrimaryUserAssignments.ps1')) 'Each runbook must be resolved independently.'
+    Assert-Condition ($mockDeploymentEnvironment.RunbookContents['Collect-PrimaryUserSignInData'] -ceq
+        [IO.File]::ReadAllText($adjacentCollectorPath)) 'A missing parent collector must fall back to the adjacent file.'
+    Assert-Condition ($mockDeploymentEnvironment.RunbookContents['Repair-PrimaryUserAssignments'] -ceq
+        [IO.File]::ReadAllText((Join-Path $layoutRunbooksDirectory 'Repair-PrimaryUserAssignments.ps1'))) 'Each runbook must be resolved independently.'
 
     Remove-Item -LiteralPath (Join-Path $layoutRunbooksDirectory 'Repair-PrimaryUserAssignments.ps1') -Force
     & $deploymentScript @initialParameters -ForceRecreate -SkipGraphPermissionGrant | Out-Null
     foreach ($runbookName in $runbookNames) {
-        Assert-Condition ($mockDeploymentEnvironment.ImportedRunbookPaths[$runbookName] -eq
-            (Join-Path $layoutDeploymentDirectory "$runbookName.ps1")) 'Both runbooks must support deployment from the same folder.'
+        Assert-Condition ($mockDeploymentEnvironment.RunbookContents[$runbookName] -ceq
+            [IO.File]::ReadAllText((Join-Path $layoutDeploymentDirectory "$runbookName.ps1"))) 'Both runbooks must support deployment from the same folder.'
     }
 
     Remove-Item -LiteralPath $adjacentCollectorPath -Force
@@ -577,6 +685,9 @@ try {
         $mockDeploymentEnvironment.Imports -eq $importsBeforeSourcelessResume) 'Imported runbooks must not require source files on resume.'
     Assert-Condition ($sourcelessOutput.Contains($parentCollectorPath) -and
         $sourcelessOutput.Contains('content changes were not checked')) 'Sourceless resumes must report the unchecked runbook.'
+    $mockDeploymentEnvironment.Runbooks['Collect-PrimaryUserSignInData'].Parameters = @('StorageAccountName')
+    Assert-DeploymentFailure -Parameters $resumeParameters `
+        -ExpectedMessage 'does not declare the schedule parameters RetentionDays, and its source file was not found to import it again'
     $mockDeploymentEnvironment.Runbooks.Remove('Collect-PrimaryUserSignInData')
     Assert-DeploymentFailure -Parameters $resumeParameters -ExpectedMessage 'is not published in Automation Account'
 

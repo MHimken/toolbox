@@ -2,6 +2,13 @@
 
 ## 2026
 
+### 27th of November
+
+* Fixed schedule registration failing with `Invalid runbook parameters.` when Az.Automation 1.13.0 is installed. Its `Import-AzAutomationRunbook` uploads the script as a JSON string, so Azure stored the runbooks as one line with literal `\n` and without parameters ([Azure/azure-powershell#30466](https://github.com/Azure/azure-powershell/issues/30466)). The deployment script now uploads the unchanged runbook files through the Azure Automation REST API and stops when a published runbook does not declare the parameters of its file.
+* `-Resume` and reruns now also check the parameters of published runbooks and import a runbook again when they are missing, which repairs deployments affected by Az.Automation 1.13.0. A resume without the runbook files stops with copy instructions when a published runbook lacks its schedule parameters.
+* Confirmation prompts now state that `YES` must be typed in capital letters. A lowercase `yes` repeats the prompt instead of cancelling.
+* `Tests\DeploymentResume.Tests.ps1` now emulates the runbook REST API and, like Az.Automation, rejects schedule parameters that the published runbook does not declare.
+
 ### 11th of November
 
 * Devices can now be excluded from primary-user assignment by Microsoft Entra group, including nested groups, and by device name prefix, for example shared devices. The analyzer reads the exclusions from the new Automation variables `RepairPrimaryUser-ExcludedGroupIds` and `RepairPrimaryUser-ExcludedDeviceNamePrefixes`. Excluded devices never get a primary user, and an existing primary user is removed, even without collected sign-ins. Removals appear in previews, are audited with `ChangeReason` `Excluded` and the matching rule in `ExcludedBy`, and are counted in `AnalysisRuns`.

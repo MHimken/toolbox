@@ -9,6 +9,10 @@
     and completed stages to a local JSON checkpoint so interrupted deployments can continue.
     Finds each runbook in the parent Runbooks folder first, then beside this deployment script. A resume
     without the runbook files verifies the runbooks that an earlier run imported.
+    Imports the runbooks through the Azure Automation REST API and verifies that each published runbook
+    declares its parameters. A resume imports a runbook again when its published parameters are missing,
+    for example after Import-AzAutomationRunbook from Az.Automation 1.13.0 stored it as one line.
+    Confirmation prompts continue only when YES is typed in capital letters.
     When the signed-in account cannot create Azure role assignments, for example with only the
     Contributor role, deploys everything else and prints the table role assignments that an
     administrator must create. A later -Resume verifies them and completes the deployment.
@@ -98,10 +102,20 @@ $script:TemporaryBicepDirectory = $null
 $script:AzureNotFoundErrorCodes = @('ResourceNotFound', 'ResourceGroupNotFound', 'ParentResourceNotFound', 'RoleAssignmentNotFound')
 $script:StorageTableDataContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
 $script:MissingTableRoleScopes = @()
+# Matches the Automation Account API version in main.bicep.
+$script:AutomationApiVersion = '2023-11-01'
+$script:AutomationAccountLocation = ''
 
 function Confirm-Action {
     param([Parameter(Mandatory = $true)][string]$Message)
-    return (Read-Host "$Message Type YES to continue") -ceq 'YES'
+
+    while ($true) {
+        $answer = ([string](Read-Host "$Message Type YES in capital letters to continue")).Trim()
+        if ($answer -ceq 'YES') { return $true }
+        # Any answer other than a yes in the wrong letter case cancels.
+        if ($answer -ne 'YES') { return $false }
+        Write-Warning 'Confirmation requires YES in capital letters. Type YES to continue, or any other answer to cancel.'
+    }
 }
 
 function Initialize-DeploymentState {
@@ -250,13 +264,29 @@ function Test-AzureResourceNotFound {
         $OperationError.FullyQualifiedErrorId -like '*ResourceGroupNotFound*'
 }
 
+function Test-AzureNotFoundResponse {
+    param([int]$StatusCode, [string]$Content)
+
+    if ($StatusCode -ne 404) { return $false }
+    try {
+        $azureError = ConvertFrom-Json -InputObject $Content -AsHashtable -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    return $azureError -is [System.Collections.IDictionary] -and
+        $azureError.Contains('error') -and
+        $azureError['error'] -is [System.Collections.IDictionary] -and
+        $azureError['error'].Contains('code') -and
+        [string]$azureError['error']['code'] -in $script:AzureNotFoundErrorCodes
+}
+
 function Get-DeploymentResource {
     param([string]$ResourceId)
 
     # Extension resources use the API version of their own provider, not the parent Storage provider.
     $resourceApiVersion = switch -Wildcard ($ResourceId) {
         '*/providers/Microsoft.Authorization/roleAssignments/*' { '2022-04-01'; break }
-        '*/providers/Microsoft.Automation/automationAccounts/*' { '2023-11-01'; break }
+        '*/providers/Microsoft.Automation/automationAccounts/*' { $script:AutomationApiVersion; break }
         '*/providers/Microsoft.Storage/storageAccounts/*' { '2023-05-01'; break }
         default { throw "No deployment inventory API version is defined for resource '$ResourceId'." }
     }
@@ -274,20 +304,7 @@ function Get-DeploymentResource {
     $statusCode = [int]$response.StatusCode
     if ($statusCode -lt 200 -or $statusCode -ge 300) {
         $errorBody = [string]$response.Content
-        if ($statusCode -eq 404) {
-            try {
-                $azureError = ConvertFrom-Json -InputObject $errorBody -AsHashtable -ErrorAction Stop
-            } catch {
-                throw "Azure resource lookup failed for '$ResourceId' (HTTP $statusCode). Response: $errorBody"
-            }
-            if ($azureError -is [System.Collections.IDictionary] -and
-                $azureError.Contains('error') -and
-                $azureError['error'] -is [System.Collections.IDictionary] -and
-                $azureError['error'].Contains('code') -and
-                [string]$azureError['error']['code'] -in $script:AzureNotFoundErrorCodes) {
-                return $null
-            }
-        }
+        if (Test-AzureNotFoundResponse -StatusCode $statusCode -Content $errorBody) { return $null }
         throw "Azure resource lookup failed for '$ResourceId' (HTTP $statusCode). Response: $errorBody"
     }
 
@@ -329,6 +346,7 @@ function Update-DeploymentResourceInventory {
             $script:DeploymentState.completedStages.Remove('AzureResourcesReady') | Out-Null
         }
         $script:DeploymentState.managedIdentityPrincipalId = $currentPrincipalId
+        $script:AutomationAccountLocation = [string]$automationAccount.Location
         if ([string]::IsNullOrWhiteSpace($currentPrincipalId)) { $allResourcesPresent = $false }
     } else {
         $script:DeploymentState.managedIdentityPrincipalId = ''
@@ -667,30 +685,161 @@ function Get-SolutionRunbookPath {
     throw $notFoundMessage
 }
 
+function Get-ResourceManagerAccessToken {
+    param([Parameter(Mandatory = $true)][string]$ResourceUrl)
+
+    $tokenParameters = @{ ResourceUrl = $ResourceUrl; ErrorAction = 'Stop' }
+    # Older Az.Accounts versions return a plain-text token unless -AsSecureString is used.
+    if ((Get-Command -Name Get-AzAccessToken -ErrorAction Stop).Parameters.ContainsKey('AsSecureString')) {
+        $tokenParameters.AsSecureString = $true
+    }
+    $accessToken = (Get-AzAccessToken @tokenParameters).Token
+    if ($accessToken -is [securestring]) { return $accessToken }
+    return ConvertTo-SecureString -String ([string]$accessToken) -AsPlainText -Force
+}
+
+# Sends a runbook request to the Azure Automation REST API and waits until asynchronous operations finish.
+function Invoke-AutomationRunbookRequest {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('GET', 'PUT', 'POST')][string]$Method,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [ValidateSet('', 'draft/content', 'publish')][string]$Operation = '',
+        [string]$Body,
+        [string]$ContentType = 'application/json',
+        [switch]$AllowNotFound
+    )
+
+    $resourceManagerUrl = [string](Get-AzContext -ErrorAction Stop).Environment.ResourceManagerUrl
+    if ([string]::IsNullOrWhiteSpace($resourceManagerUrl)) { throw 'The Azure context does not define a Resource Manager endpoint.' }
+    $runbookPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Automation/" +
+        "automationAccounts/$script:ResolvedAutomationAccountName/runbooks/$Name"
+    if (-not [string]::IsNullOrEmpty($Operation)) { $runbookPath += "/$Operation" }
+    $requestUri = "$($resourceManagerUrl.TrimEnd('/'))$runbookPath`?api-version=$script:AutomationApiVersion"
+    $requestParameters = @{ Uri = $requestUri; Method = $Method }
+    if ($PSBoundParameters.ContainsKey('Body')) {
+        # UTF-8 bytes without a byte order mark keep the runbook text unchanged on every PowerShell 7 version.
+        $requestParameters.Body = [Text.UTF8Encoding]::new($false).GetBytes($Body)
+        $requestParameters.ContentType = $ContentType
+    }
+
+    $deadline = [datetime]::UtcNow.AddMinutes(10)
+    while ($true) {
+        $accessToken = Get-ResourceManagerAccessToken -ResourceUrl $resourceManagerUrl
+        $response = Invoke-WebRequest @requestParameters -Authentication Bearer -Token $accessToken -SkipHttpErrorCheck -ErrorAction Stop
+        $statusCode = [int]$response.StatusCode
+        if ($statusCode -ne 202) { break }
+
+        # Content uploads and publishing return 202 and a Location that returns 202 until the operation finishes.
+        $locationHeader = [string]@($response.Headers['Location'])[0]
+        if (-not [string]::IsNullOrWhiteSpace($locationHeader)) {
+            $operationUri = $null
+            if (-not [uri]::TryCreate($locationHeader, [UriKind]::Absolute, [ref]$operationUri) -or
+                $operationUri.Scheme -ne [uri]::UriSchemeHttps -or $operationUri.Host -ne ([uri]$resourceManagerUrl).Host) {
+                throw "Azure Automation request $Method $runbookPath returned an unexpected operation location: $locationHeader"
+            }
+            $requestParameters = @{ Uri = $locationHeader; Method = 'GET' }
+        } elseif ($requestParameters.Uri -eq $requestUri) {
+            throw "Azure Automation accepted request $Method $runbookPath without an operation location to monitor."
+        }
+        if ([datetime]::UtcNow -ge $deadline) {
+            throw "Azure Automation request $Method $runbookPath did not finish within 10 minutes."
+        }
+        $retryAfterSeconds = 5
+        $parsedRetryAfter = 0
+        if ([int]::TryParse([string]@($response.Headers['Retry-After'])[0], [ref]$parsedRetryAfter)) {
+            $retryAfterSeconds = [Math]::Min([Math]::Max($parsedRetryAfter, 0), 60)
+        }
+        Start-Sleep -Seconds $retryAfterSeconds
+    }
+
+    $responseContent = if ($response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($response.Content) } else { [string]$response.Content }
+    if ($statusCode -ge 200 -and $statusCode -lt 300) { return $responseContent }
+    if ($AllowNotFound -and (Test-AzureNotFoundResponse -StatusCode $statusCode -Content $responseContent)) { return $null }
+    throw "Azure Automation request $Method $runbookPath failed (HTTP $statusCode). Response: $responseContent"
+}
+
+function Get-RunbookParameterName {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $parseErrors = $null
+    $runbookAst = [Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$parseErrors)
+    if (@($parseErrors).Count -gt 0) { throw "Runbook '$Path' cannot be parsed: $(@($parseErrors)[0].Message)" }
+    if ($null -eq $runbookAst.ParamBlock) { return }
+    foreach ($runbookParameter in $runbookAst.ParamBlock.Parameters) { $runbookParameter.Name.VariablePath.UserPath }
+}
+
+# Returns whether the runbook is published and which of the expected parameters its published version lacks.
+function Get-SolutionRunbookStatus {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [string[]]$ParameterName
+    )
+
+    $published = $false
+    $publishedParameterNames = @()
+    $runbookContent = Invoke-AutomationRunbookRequest -Method GET -Name $Name -AllowNotFound
+    if ($null -ne $runbookContent) {
+        $runbook = ConvertFrom-Json -InputObject $runbookContent -AsHashtable -ErrorAction Stop
+        if ($runbook -isnot [System.Collections.IDictionary] -or $runbook['properties'] -isnot [System.Collections.IDictionary]) {
+            throw "Azure returned an unexpected runbook for '$Name'."
+        }
+        $published = [string]$runbook['properties']['state'] -eq 'Published'
+        if ($runbook['properties']['parameters'] -is [System.Collections.IDictionary]) {
+            $publishedParameterNames = @($runbook['properties']['parameters'].Keys)
+        }
+    }
+    return [pscustomobject]@{
+        Published = $published
+        # Azure Automation can change the letter case of parameter names, so -notin compares them without case.
+        MissingParameterNames = @(foreach ($expectedName in $ParameterName) {
+            if ($expectedName -notin $publishedParameterNames) { $expectedName }
+        })
+    }
+}
+
+# Import-AzAutomationRunbook from Az.Automation 1.13.0 uploads the runbook as a JSON string, which Azure stores as one
+# line without parameters (Azure/azure-powershell#30466). The REST API receives the unchanged file as text/powershell.
 function Import-SolutionRunbook {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)][string]$Path
     )
 
-    Import-AzAutomationRunbook -ResourceGroupName $ResourceGroupName -AutomationAccountName $script:ResolvedAutomationAccountName `
-        -Name $Name -Path $Path -Type PowerShell72 -Published -Force -ErrorAction Stop | Out-Null
+    $parameterNames = @(Get-RunbookParameterName -Path $Path)
+    $runbookDefinition = @{
+        name       = $Name
+        location   = $script:AutomationAccountLocation
+        properties = @{ runbookType = 'PowerShell72'; logVerbose = $false; logProgress = $false; draft = @{} }
+    } | ConvertTo-Json -Depth 5 -Compress
+    Invoke-AutomationRunbookRequest -Method PUT -Name $Name -Body $runbookDefinition | Out-Null
+    Invoke-AutomationRunbookRequest -Method PUT -Name $Name -Operation 'draft/content' `
+        -Body ([IO.File]::ReadAllText($Path)) -ContentType 'text/powershell' | Out-Null
+    Invoke-AutomationRunbookRequest -Method POST -Name $Name -Operation 'publish' | Out-Null
+
+    $runbookStatus = Get-SolutionRunbookStatus -Name $Name -ParameterName $parameterNames
+    if (-not $runbookStatus.Published) {
+        throw "Runbook '$Name' was uploaded, but Azure Automation does not show it as published. Resume the deployment to import it again."
+    }
+    if ($runbookStatus.MissingParameterNames.Count -gt 0) {
+        throw ("Runbook '$Name' was uploaded, but the published runbook does not declare the parameters " +
+            "$($runbookStatus.MissingParameterNames -join ', '). Check the runbook content in the Azure portal, then resume the " +
+            'deployment to import it again.')
+    }
     Write-Output "Imported and published runbook $Name."
 }
 
-function Test-SolutionRunbookPublished {
-    param([string]$Name)
-
-    $runbooks = @(Get-AzAutomationRunbook -ResourceGroupName $ResourceGroupName `
-        -AutomationAccountName $script:ResolvedAutomationAccountName -ErrorAction Stop)
-    return @($runbooks | Where-Object { $_.Name -eq $Name -and $_.State -eq 'Published' }).Count -eq 1
-}
-
 function Test-SolutionRunbookReady {
-    param([string]$Name, [string]$Fingerprint)
+    param([string]$Name, [string]$Path, [string]$Fingerprint)
 
     if (-not (Test-DeploymentStageCompleted -Stage $Name -Fingerprint $Fingerprint)) { return $false }
-    return Test-SolutionRunbookPublished -Name $Name
+    $runbookStatus = Get-SolutionRunbookStatus -Name $Name -ParameterName @(Get-RunbookParameterName -Path $Path)
+    if (-not $runbookStatus.Published) { return $false }
+    if ($runbookStatus.MissingParameterNames.Count -gt 0) {
+        Write-Warning ("Published runbook $Name does not declare the parameters $($runbookStatus.MissingParameterNames -join ', '). " +
+            'Importing it again. Runbooks imported with Az.Automation 1.13.0 are stored as one line without parameters.')
+        return $false
+    }
+    return $true
 }
 
 function Test-SolutionScheduleReady {
@@ -853,21 +1002,30 @@ try {
         }
         Write-DeploymentState -Stage 'ExclusionVariables'
 
+        $collectorScheduleParameters = @{ StorageAccountName = $StorageAccountName; RetentionDays = $RetentionDays }
+        $analyzerScheduleParameters = @{ StorageAccountName = $StorageAccountName; DaysToAnalyze = $DaysToAnalyze }
         foreach ($runbookDefinition in @(
-            @{ Name = 'Collect-PrimaryUserSignInData'; Path = $collectorPath },
-            @{ Name = 'Repair-PrimaryUserAssignments'; Path = $analyzerPath }
+            @{ Name = 'Collect-PrimaryUserSignInData'; Path = $collectorPath; ScheduleParameters = $collectorScheduleParameters },
+            @{ Name = 'Repair-PrimaryUserAssignments'; Path = $analyzerPath; ScheduleParameters = $analyzerScheduleParameters }
         )) {
             if ($null -eq $runbookDefinition.Path) {
-                if (-not (Test-SolutionRunbookPublished -Name $runbookDefinition.Name)) {
+                $runbookStatus = Get-SolutionRunbookStatus -Name $runbookDefinition.Name -ParameterName @($runbookDefinition.ScheduleParameters.Keys)
+                if (-not $runbookStatus.Published) {
                     throw ("Runbook '$($runbookDefinition.Name)' is not published in Automation Account '$script:ResolvedAutomationAccountName', " +
                         "and its source file was not found. Copy $($runbookDefinition.Name).ps1 into the Runbooks folder above this script " +
                         'or beside this script, then resume.')
+                }
+                if ($runbookStatus.MissingParameterNames.Count -gt 0) {
+                    throw ("Published runbook '$($runbookDefinition.Name)' does not declare the schedule parameters " +
+                        "$($runbookStatus.MissingParameterNames -join ', '), and its source file was not found to import it again. " +
+                        'Runbooks imported with Az.Automation 1.13.0 are stored as one line without parameters. ' +
+                        "Copy $($runbookDefinition.Name).ps1 into the Runbooks folder above this script or beside this script, then resume.")
                 }
                 Write-Output "Verified published runbook $($runbookDefinition.Name); its source file is unavailable, so content changes were not checked."
                 continue
             }
             $runbookFingerprint = (Get-FileHash -LiteralPath $runbookDefinition.Path -Algorithm SHA256).Hash
-            if (-not (Test-SolutionRunbookReady -Name $runbookDefinition.Name -Fingerprint $runbookFingerprint)) {
+            if (-not (Test-SolutionRunbookReady -Name $runbookDefinition.Name -Path $runbookDefinition.Path -Fingerprint $runbookFingerprint)) {
                 Start-DeploymentStage -Stage $runbookDefinition.Name
                 Import-SolutionRunbook -Name $runbookDefinition.Name -Path $runbookDefinition.Path
                 $script:DeploymentState.automationResourceIds[$runbookDefinition.Name] = "$automationResourceId/runbooks/$($runbookDefinition.Name)"
@@ -880,8 +1038,7 @@ try {
         if (-not (Test-SolutionScheduleReady -RunbookName 'Collect-PrimaryUserSignInData' -ScheduleName 'RepairPrimaryUser-DailyCollection')) {
             Start-DeploymentStage -Stage 'RepairPrimaryUser-DailyCollection'
             Set-RunbookSchedule -RunbookName 'Collect-PrimaryUserSignInData' -ScheduleName 'RepairPrimaryUser-DailyCollection' `
-                -StartTime (Get-NextUtcStartTime -Time $CollectorStartTimeUtc) -Frequency Daily `
-                -Parameters @{ StorageAccountName = $StorageAccountName; RetentionDays = $RetentionDays }
+                -StartTime (Get-NextUtcStartTime -Time $CollectorStartTimeUtc) -Frequency Daily -Parameters $collectorScheduleParameters
             $script:DeploymentState.automationResourceIds['RepairPrimaryUser-DailyCollection'] = "$automationResourceId/schedules/RepairPrimaryUser-DailyCollection"
             Write-DeploymentState -Stage 'RepairPrimaryUser-DailyCollection'
         }
@@ -889,7 +1046,7 @@ try {
             Start-DeploymentStage -Stage 'RepairPrimaryUser-WeeklyAnalysis'
             Set-RunbookSchedule -RunbookName 'Repair-PrimaryUserAssignments' -ScheduleName 'RepairPrimaryUser-WeeklyAnalysis' `
                 -StartTime (Get-NextUtcStartTime -Time $AnalyzerStartTimeUtc -DayOfWeek $AnalyzerDayOfWeek) -Frequency Weekly `
-                -DayOfWeek $AnalyzerDayOfWeek -Parameters @{ StorageAccountName = $StorageAccountName; DaysToAnalyze = $DaysToAnalyze }
+                -DayOfWeek $AnalyzerDayOfWeek -Parameters $analyzerScheduleParameters
             $script:DeploymentState.automationResourceIds['RepairPrimaryUser-WeeklyAnalysis'] = "$automationResourceId/schedules/RepairPrimaryUser-WeeklyAnalysis"
             Write-DeploymentState -Stage 'RepairPrimaryUser-WeeklyAnalysis'
         }

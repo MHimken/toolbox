@@ -2,6 +2,12 @@
 
 ## 2026
 
+### 23rd of November
+
+* New: Send-StaleDeviceCleanupAlertOnPrem.ps1 - on-premises copy of the Intune\Runbooks stale-device cleanup alert. Signs in to Microsoft Graph with a certificate or interactively, routes the forecast by an Entra device extension attribute, and sends one digest per recipient through a configurable Exchange server over SMTP.
+* New: tests\Test-StaleDeviceCleanupAlertOnPrem.ps1 - offline checks with synthetic Graph data, pickup-directory SMTP delivery, and a closed-port failure run.
+* Docs: README.md - documents the on-premises stale-device cleanup alert.
+
 ### 1st of September
 
 * New: Analyze-CSP-Header.ps1 - analyzes enforced and report-only Content-Security-Policy headers for supplied HTTPS sites and creates a self-contained interactive HTML report. Includes a public-domain demo report.

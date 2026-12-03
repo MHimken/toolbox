@@ -34,9 +34,11 @@ If the deploying account cannot create role assignments, for example with only `
 
 ## Deployment
 
-Run the deployment from PowerShell 7.2 or later on an administration workstation or Azure Cloud Shell. The script uses `bicep` from PATH if available. On Windows, if it is missing, the script asks to download a temporary Bicep executable from the official Azure Bicep release. Use `-InstallTemporaryBicep` to approve this download without a prompt.
+Run the deployment from PowerShell 7.2 or later on an administration workstation or Azure Cloud Shell. The script uses `bicep` from PATH if available. On Windows, if it is missing, the script asks to download a temporary Bicep executable from the official Azure Bicep release. Use `-InstallTemporaryBicep` to approve this download without a prompt. Confirmation prompts, such as this download, installing missing modules, or continuing a saved deployment without `-Resume`, continue only when you type `YES` in capital letters. A lowercase `yes` repeats the prompt, and any other answer cancels.
 
-Keep `main.bicep` from the same version beside `Deploy-RepairPrimaryUser.ps1`; the script stops if the template is older. For each runbook, the deployment checks `..\Runbooks` first, then the deployment script's own folder. If neither location contains the required file, deployment stops and reports both checked paths. A `-Resume` run is the exception for runbooks that an earlier run already imported: it verifies they are still published and skips content checks, so only the deployment script, `main.bicep`, and the checkpoint are needed.
+Keep `main.bicep` from the same version beside `Deploy-RepairPrimaryUser.ps1`; the script stops if the template is older. For each runbook, the deployment checks `..\Runbooks` first, then the deployment script's own folder. If neither location contains the required file, deployment stops and reports both checked paths. A `-Resume` run is the exception for runbooks that an earlier run already imported: it verifies they are still published and declare their schedule parameters, and skips content checks, so only the deployment script, `main.bicep`, and the checkpoint are needed.
+
+The script imports each runbook file unchanged through the Azure Automation REST API, then checks that the published runbook declares every parameter of the file. A `-Resume` run or rerun imports a runbook again when its published version is missing parameters.
 
 The downloaded executable must have a valid Microsoft Authenticode signature before it is run. It is added to PATH only for this deployment; the original PATH is restored and the temporary directory is removed on success or failure. No administrator rights are normally required. On other platforms, install Bicep on PATH before deploying.
 
@@ -252,6 +254,8 @@ To add device exclusions to an existing deployment, rerun the deployment script 
 - A stale analysis lock is replaced after 12 hours by default. Lower `StaleLockHours` only when a complete analysis is known to finish sooner.
 
 The analyzer fails closed: missing daily data, invalid or unreadable device exclusions, Graph retrieval failures, or lock conflicts stop the run before new assignments or removals are submitted. Individual batch failures are audited and do not hide successful updates from the same run.
+
+If a deployment stops with `Invalid runbook parameters.` while registering a schedule, or a runbook in the portal shows its script as one line containing `\n`, the runbook was imported with `Import-AzAutomationRunbook` from Az.Automation 1.13.0 ([Azure/azure-powershell#30466](https://github.com/Azure/azure-powershell/issues/30466)). That version uploads the script as a JSON string, so Azure stores it as one line without its parameters. Rerun the current deployment script with `-Resume`, or with the original parameters if the checkpoint file is not available. It finds the missing parameters, imports the runbook again from its file, and registers the schedules. Keep the runbook files in `..\Runbooks` or beside the deployment script for this run.
 
 ## Cost and scale
 
